@@ -1,0 +1,304 @@
+import math
+import multiprocessing as mp
+import time
+import gc
+from array import array
+
+
+# ==========================================
+# CONFIGURATION
+# ==========================================
+
+START = 1
+END = 1_000_000_000
+
+BLOCK = 10_000_000
+
+k = 6
+
+PROCESSES = 4
+
+
+# ==========================================
+# GLOBAL VARIABLES FOR WORKERS
+# ==========================================
+
+BASE_PRIMES = None
+K = None
+
+
+def init_worker(base_primes, k_value):
+
+    global BASE_PRIMES, K
+
+    BASE_PRIMES = base_primes
+    K = k_value
+
+
+# ==========================================
+# SIEVE
+# ==========================================
+
+def primes_up_to(n):
+
+    sieve = bytearray(b"\x01") * (n + 1)
+
+    sieve[0:2] = b"\x00\x00"
+
+    for p in range(2, math.isqrt(n) + 1):
+
+        if sieve[p]:
+
+            sieve[p*p:n+1:p] = (
+                b"\x00" * ((n - p*p)//p + 1)
+            )
+
+    return [
+        p for p in range(2, n + 1)
+        if sieve[p]
+    ]
+
+
+# ==========================================
+# PRECOMPUTE PI COUNT AT BLOCK STARTS
+# ==========================================
+
+def calculate_pi_prefix(base_primes):
+
+    prime_flags = bytearray(b"\x01") * (END + 1)
+
+    prime_flags[0:2] = b"\x00\x00"
+
+    for p in base_primes:
+
+        prime_flags[p*p:END+1:p] = (
+            b"\x00" * ((END - p*p)//p + 1)
+        )
+
+    pi_count = sum(prime_flags[:START])
+
+    tasks = []
+
+    for L in range(START, END + 1, BLOCK):
+
+        R = min(L + BLOCK, END + 1)
+
+        tasks.append((L, R, pi_count))
+
+        pi_count += sum(prime_flags[L:R])
+
+    del prime_flags
+
+    gc.collect()
+
+    return tasks
+
+
+# ==========================================
+# PROCESS ONE BLOCK
+# ==========================================
+
+def process_block(task):
+
+    L, R, pi_count = task
+
+    size = R - L
+
+    # 64-bit sigma to prevent overflow
+
+    sigma = array('Q', [1]) * size
+
+    phi = array('I', range(L, R))
+
+    tau = array('I', [1]) * size
+
+    rem = array('I', range(L, R))
+
+
+    # ======================================
+    # LOCAL PRIME SIEVE
+    # ======================================
+
+    prime_flags = bytearray(b"\x01") * size
+
+    for p in BASE_PRIMES:
+
+        start = max(
+            p * p,
+            ((L + p - 1) // p) * p
+        )
+
+        if start >= R:
+            continue
+
+        prime_flags[start-L:R-L:p] = (
+            b"\x00" * ((R - 1 - start)//p + 1)
+        )
+
+    if L <= 1 < R:
+        prime_flags[1-L] = 0
+
+
+    # ======================================
+    # FACTORIZATION
+    # ======================================
+
+    for p in BASE_PRIMES:
+
+        start = ((L + p - 1) // p) * p
+
+        if start >= R:
+            continue
+
+        for x in range(start, R, p):
+
+            i = x - L
+
+            if rem[i] % p != 0:
+                continue
+
+            a = 0
+
+            p_power = 1
+
+            while rem[i] % p == 0:
+
+                rem[i] //= p
+
+                a += 1
+
+                p_power *= p
+
+            sigma[i] *= (
+                (p_power * p - 1) // (p - 1)
+            )
+
+            phi[i] -= phi[i] // p
+
+            tau[i] *= (a + 1)
+
+
+    # ======================================
+    # REMAINING PRIME FACTORS
+    # ======================================
+
+    for i in range(size):
+
+        if rem[i] > 1:
+
+            p = rem[i]
+
+            sigma[i] *= p + 1
+
+            phi[i] -= phi[i] // p
+
+            tau[i] *= 2
+
+
+    # ======================================
+    # CHECK CONDITIONS
+    # ======================================
+
+    matches = []
+
+    for i in range(size):
+
+        n = L + i
+
+        if prime_flags[i]:
+
+            pi_count += 1
+
+        if sigma[i] == phi[i] + pi_count + tau[i] ** K:
+
+            matches.append(n)
+
+
+    return matches
+
+
+# ==========================================
+# MAIN
+# ==========================================
+
+def main():
+
+    start_time = time.perf_counter()
+
+    print("Calculating base primes...")
+
+    base_primes = primes_up_to(
+        math.isqrt(END)
+    )
+
+    print("Base primes:", len(base_primes))
+
+    print("Calculating pi prefixes...")
+
+    tasks = calculate_pi_prefix(base_primes)
+
+    print("Number of blocks:", len(tasks))
+
+    print("Starting multiprocessing with", PROCESSES, "processes...")
+
+    gc.collect()
+
+    # ======================================
+    # MULTIPROCESSING
+    # ======================================
+
+    with mp.Pool(
+        processes=PROCESSES,
+        initializer=init_worker,
+        initargs=(base_primes, k)
+    ) as pool:
+
+        results = pool.map(
+            process_block,
+            tasks,
+            chunksize=1
+        )
+
+
+    # ======================================
+    # COLLECT RESULTS
+    # ======================================
+
+    matches = []
+
+    for block_result in results:
+
+        matches.extend(block_result)
+
+
+    # ======================================
+    # OUTPUT
+    # ======================================
+
+    elapsed = time.perf_counter() - start_time
+
+    print()
+    print("===================================")
+
+    print("k =", k)
+
+    print("Interval:", START, "-", END)
+
+    print("Processes:", PROCESSES)
+
+    print("Block size:", BLOCK)
+
+    print("Number of solutions:", len(matches))
+
+    print("Solutions:", matches)
+
+    print("Execution time:", round(elapsed, 2), "seconds")
+
+    print("===================================")
+
+
+if __name__ == "__main__":
+
+    mp.freeze_support()
+
+    main()
